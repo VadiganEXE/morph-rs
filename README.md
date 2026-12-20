@@ -6,18 +6,25 @@
 
 No weight *values* are stored. Values live only in **table identifiers**. Occurrences are **positional bits**. Empty regions cost nothing.
 
-## Native quantization
+## Numeric formats (not Q-format)
 
-Supported without dequantizing to FP16/FP32:
+MORPH uses modular **numeric format adapters**. GGUF / safetensors are containers only.
 
-| Format | Status |
-|--------|--------|
-| Q4_0, Q4_1 | Exact block extract / reconstruct |
-| Q8_0 | Exact block extract / reconstruct |
-| Q2_K, Q3_K, Q4_K, Q5_K, Q6_K | Exact byte-preserving path (field split ongoing) |
-| F32 / F16 / BF16 | Positional digit tables |
+| Family | Formats |
+|--------|---------|
+| Float | FP32, FP16, BF16, FP8 E4M3, FP8 E5M2, FP4 E2M1 |
+| Integer | INT8, INT4, INT16, INT32 |
+| Planned via same API | MXFP8, MXFP4, NVFP4 |
 
-**Q4 vs FP4:** Q4 (GGUF) uses block-scaled 4-bit integer codes. FP4 is a true 4-bit float (e.g. E2M1). Both are treated as native discrete codes.
+**Q-format-specific architecture has been removed.** Block-scaled integer codes are not treated as a separate “Q” subsystem; native integer + scale tables cover that role.
+
+## Scales
+
+Scales are numerical values and use the **same positional table system** as weights:
+
+```
+W_i = P_W(i) × P_S(g(i))
+```
 
 ## Build & test
 
