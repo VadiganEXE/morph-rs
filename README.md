@@ -1,43 +1,50 @@
 # morph-rs
 
-**MORPH** — positional weight representation (Rust).
+MORPH — shared positional tables + occurrence encoding (Rust).
 
-## Storage rule (phase 1)
+## What MORPH is
 
-- Ordinary occurrence → **1 bit**
-- Two-digit integer marker `11` → **2 bits**
-- Value lives only in the **table id**, not in the bit payload
+Numerical **values** live in table identifiers. Table **payloads** store only *where* that component occurs.
+
+- Ordinary occurrence → 1-bit presence (or compact sparse positions when smaller)
+- Two-digit integer case → structural marker `11` (2 bits)
 - Zeros emit nothing
+- Scales use the same positional system
+- Encoder picks **min(dense bitmap, delta VLQ)** per table by measured size
 
-For native 4-bit codes (Q4 / INT4 / FP4): each weight is one code in `0..15`.
-Packed as 4 bits/weight + scales → theoretical **8× vs FP32** (32 bits → 4 bits).
-Scales add a little overhead; measured ~**7.1× vs FP32** on Qwen2-1.5B Q4_0 before scale positional optimization.
+## What MORPH is not
 
-**Important baseline:**  
-7.8×–8× is **vs FP32-equivalent size**, not vs an already-quantized Q4 GGUF.
-A Q4 file is already ~4–4.5 bits/weight; re-encoding the same codes cannot be 8× smaller than that Q4 file without phase-2 (<1 bit/occurrence) pattern coding.
+Packing native 4-bit codes into nibbles is **conventional quant storage**, not MORPH.
+That path was a mistake in earlier experiments and is not the serialization target.
 
-## Measured (Qwen2-1.5B Q4_0)
+## Honest size notes
 
-| Item | Bytes |
-|------|------:|
-| FP32 equivalent | ~5.08 GB |
-| Q4_0 GGUF on disk | ~938 MB |
-| MORPH (4-bit codes + scales) | ~714 MB |
-| **FP32 / MORPH** | **~7.1×** |
-| Q4 GGUF / MORPH | ~1.3× |
+For nearly-uniform 4-bit code streams, information theory requires ~4 bits/weight.
+Separate per-code positional tables with dense bitmaps cost up to 16 bits/weight.
+Delta lists cost ~1 byte/occurrence × occurrences ≈ 8 bits/weight on uniform data.
+**Phase-1 positional encoding does not beat Q4 packing on uniform codes.**
+Gains require:
 
-## Numeric formats
+1. Non-uniform / structured weights (digit decomposition of FP16/BF16/FP32)
+2. Cross-table / cross-tensor pattern sharing (phase 2, <1 bit per occurrence)
 
-FP32, FP16, BF16, FP8 E4M3/E5M2, FP4 E2M1, INT8/4/16/32.  
-GGUF / safetensors are **containers**, not formats.  
-Q-format-specific architecture was removed.
+Report always includes:
+
+| Metric | Meaning |
+|--------|---------|
+| Original file size | Exact bytes of source model |
+| MORPH file size | Exact serialized positional output |
+| Ratio | Original / MORPH |
+
+Do not compare only to FP32 while ignoring the actual source file.
 
 ## Build
 
 ```bash
 cargo test
 ```
+
+32 tests covering positional round-trip, two-digit markers, serialize encoding choice, numeric adapters.
 
 ## License
 
