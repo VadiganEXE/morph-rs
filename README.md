@@ -1,32 +1,39 @@
 # morph-rs
 
-**MORPH** — Model-Agnostic Positional Weight Representation and Execution Engine (Rust).
+**MORPH** — positional weight representation (Rust).
 
-## Principle
+## Storage rule (phase 1)
 
-No weight *values* are stored. Values live only in **table identifiers**. Occurrences are **positional bits**. Empty regions cost nothing.
+- Ordinary occurrence → **1 bit**
+- Two-digit integer marker `11` → **2 bits**
+- Value lives only in the **table id**, not in the bit payload
+- Zeros emit nothing
 
-## Numeric formats (not Q-format)
+For native 4-bit codes (Q4 / INT4 / FP4): each weight is one code in `0..15`.
+Packed as 4 bits/weight + scales → theoretical **8× vs FP32** (32 bits → 4 bits).
+Scales add a little overhead; measured ~**7.1× vs FP32** on Qwen2-1.5B Q4_0 before scale positional optimization.
 
-MORPH uses modular **numeric format adapters**. GGUF / safetensors are containers only.
+**Important baseline:**  
+7.8×–8× is **vs FP32-equivalent size**, not vs an already-quantized Q4 GGUF.
+A Q4 file is already ~4–4.5 bits/weight; re-encoding the same codes cannot be 8× smaller than that Q4 file without phase-2 (<1 bit/occurrence) pattern coding.
 
-| Family | Formats |
-|--------|---------|
-| Float | FP32, FP16, BF16, FP8 E4M3, FP8 E5M2, FP4 E2M1 |
-| Integer | INT8, INT4, INT16, INT32 |
-| Planned via same API | MXFP8, MXFP4, NVFP4 |
+## Measured (Qwen2-1.5B Q4_0)
 
-**Q-format-specific architecture has been removed.** Block-scaled integer codes are not treated as a separate “Q” subsystem; native integer + scale tables cover that role.
+| Item | Bytes |
+|------|------:|
+| FP32 equivalent | ~5.08 GB |
+| Q4_0 GGUF on disk | ~938 MB |
+| MORPH (4-bit codes + scales) | ~714 MB |
+| **FP32 / MORPH** | **~7.1×** |
+| Q4 GGUF / MORPH | ~1.3× |
 
-## Scales
+## Numeric formats
 
-Scales are numerical values and use the **same positional table system** as weights:
+FP32, FP16, BF16, FP8 E4M3/E5M2, FP4 E2M1, INT8/4/16/32.  
+GGUF / safetensors are **containers**, not formats.  
+Q-format-specific architecture was removed.
 
-```
-W_i = P_W(i) × P_S(g(i))
-```
-
-## Build & test
+## Build
 
 ```bash
 cargo test
