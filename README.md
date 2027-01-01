@@ -6,7 +6,7 @@ MORPH stores numerical weight membership independently of model architecture. Te
 
 - Rust WeightProvider contract for tensor metadata and bounded tensor-relative reads.
 - FP4 E2M1 nibble decoding and packed-byte reconstruction.
-- Global FP4 numerical-table codec in src/table_codec.rs: one shared alphabet for an entire encoded stream (zero plus the fourteen nonzero E2M1 values), with a single global canonical Huffman membership stream. It does not create independent per-tensor tables.
+- Global FP4 numerical-table codec in src/table_codec.rs: a single global coordinate-presence bitmap plus fourteen shared nonzero E2M1 value tables. Zero coordinates are absent from every value table; each present coordinate belongs to exactly one table. The ordered table-membership stream uses one global canonical Huffman codebook, not independent per-tensor tables.
 - Value-exact mode normalizes +0 and -0 into the one zero symbol; zero has no separate nonzero-value table. A bit-exact signed-zero mode is not implemented yet.
 - Codec rejects malformed lengths, invalid padding, bad headers, and inconsistent symbol counts.
 - Synthetic three-layer full-alphabet FP4 network test. The test rebuilds tensors through the adapter and compares PyTorch inference outputs exactly.
@@ -14,7 +14,7 @@ MORPH stores numerical weight membership independently of model architecture. Te
 
 ## Important boundaries
 
-The global table codec is an actual compressed 15-symbol membership stream, not the earlier raw packed-FP4 pass-through. It uses Huffman coding, so the encoded size depends on the measured symbol distribution. It does not promise one bit per arbitrary FP4 weight: a 15-symbol alphabet cannot be represented losslessly by one bit without additional structural information. The skewed-distribution unit test measures a case where the artifact is smaller; the real-model 4x target still requires corpus measurements and an end-to-end artifact including tensor metadata and scales.
+The global table codec is an actual zero-free fourteen-table representation, not the earlier raw packed-FP4 pass-through. A presence bit marks whether a coordinate is nonzero; zero has no value-table entry. Every nonzero coordinate is assigned to exactly one of the fourteen global tables. The table-membership stream is Huffman-coded using one codebook for the whole stream. The encoded size therefore depends on both zero density and the measured distribution across the fourteen values. This is not a claim of one bit per arbitrary FP4 weight. The skewed-distribution unit test measures a case where the artifact is smaller; the real-model 4x target still requires corpus measurements and an end-to-end artifact including tensor metadata and scales.
 
 The current codec API encodes one flat FP4 stream. It does not yet define the complete multi-tensor on-disk container, tensor-to-global-coordinate manifest, scalable random-access checkpoints, scale-tensor representation, or OS-level virtual filesystem. The existing WeightProvider is the engine-facing seam, not a completed filesystem implementation. The synthetic PyTorch tests are correctness tests, not tests against a production inference engine.
 
