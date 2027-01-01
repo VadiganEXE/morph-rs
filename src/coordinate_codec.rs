@@ -317,8 +317,8 @@ mod tests {
     fn compact_graphs_preserve_shared_original_coordinates() {
         let mut values = vec![0u16; 4096];
         for i in 0..100 {
-            values[i * 20] = 0x3c00;
-            values[i * 20 + 1] = 0x4000;
+            values[i] = 0x3c00;
+            values[100 + i] = 0x4000;
         }
         let encoded = encode_coordinate_fp16_bits(&values).unwrap();
         let decoded = decode_coordinate_fp16_bits(&encoded).unwrap();
