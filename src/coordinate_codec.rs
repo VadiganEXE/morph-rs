@@ -54,7 +54,7 @@ struct Candidate {
 }
 
 fn bitset_len(count: usize) -> usize {
-    count / 8 + usize::from(count % 8 != 0)
+    count / 8 + if count % 8 == 0 { 0 } else { 1 }
 }
 
 fn put_u64(out: &mut Vec<u8>, value: usize) -> Result<(), CoordinateCodecError> {
