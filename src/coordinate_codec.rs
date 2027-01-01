@@ -6,7 +6,7 @@
 //! coordinate order. Tables are selected only when their bitmap plus metadata
 //! costs less than the raw 16-bit occurrences they replace.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MAGIC: &[u8; 8] = b"MRC16\0\x01\0";
 const FIXED_HEADER_LEN: usize = 8 + 8 + 4 + 8;
@@ -71,9 +71,16 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
         tables.clear();
     }
 
-    let table_values: std::collections::HashSet<u16> =
-        tables.iter().map(|(value, _)| *value).collect();
-    let residual_count = values.iter().filter(|v| !table_values.contains(v)).count();
+    let table_index: HashMap<u16, usize> = tables.iter().enumerate()
+        .map(|(index, (value, _))| (*value, index))
+        .collect();
+    let residual_count = values.iter().filter(|v| !table_index.contains_key(v)).count();
+    let mut bitmaps = vec![vec![0u8; bitmap_len]; tables.len()];
+    for (coordinate, value) in values.iter().enumerate() {
+        if let Some(&table) = table_index.get(value) {
+            bitmaps[table][coordinate / 8] |= 1u8 << (coordinate % 8);
+        }
+    }
 
     let table_count = u32::try_from(tables.len()).map_err(|_| CoordinateCodecError::InvalidHeader)?;
     let mut out = Vec::new();
@@ -82,20 +89,14 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
     out.extend_from_slice(&table_count.to_le_bytes());
     out.extend_from_slice(&(residual_count as u64).to_le_bytes());
 
-    for (value, frequency) in &tables {
+    for (index, (value, frequency)) in tables.iter().enumerate() {
         out.extend_from_slice(&value.to_le_bytes());
         out.extend_from_slice(&frequency.to_le_bytes());
-        let mut bitmap = vec![0u8; bitmap_len];
-        for (coordinate, &word) in values.iter().enumerate() {
-            if word == *value {
-                bitmap[coordinate / 8] |= 1u8 << (coordinate % 8);
-            }
-        }
-        out.extend_from_slice(&bitmap);
+        out.extend_from_slice(&bitmaps[index]);
     }
 
     for &word in values {
-        if !table_values.contains(&word) {
+        if !table_index.contains_key(&word) {
             out.extend_from_slice(&word.to_le_bytes());
         }
     }
@@ -268,14 +269,18 @@ mod tests {
 
     #[test]
     fn rejects_overlapping_table_bitmaps() {
-        let values = std::iter::repeat(0x3c00u16).take(1000).collect::<Vec<_>>();
+        let mut values = Vec::new();
+        values.extend(std::iter::repeat(0x3c00u16).take(1000));
+        values.extend(std::iter::repeat(0x4000u16).take(1000));
         let mut encoded = encode_coordinate_fp16_bits(&values).unwrap();
-        let bitmap_start = FIXED_HEADER_LEN + TABLE_META_LEN;
-        // Corrupt a second table by duplicating the first table's membership.
-        // A second table is not present in this fixture, so instead corrupt the
-        // declared residual count and verify strict container validation.
-        encoded[20..28].copy_from_slice(&0u64.to_le_bytes());
-        let _ = bitmap_start;
-        assert!(decode_coordinate_fp16_bits(&encoded).is_err());
+        let bitmap_len = (values.len() + 7) / 8;
+        let second_bitmap = FIXED_HEADER_LEN + (TABLE_META_LEN + bitmap_len) + TABLE_META_LEN;
+        // Move one second-table bit onto coordinate zero, already owned by table one.
+        encoded[second_bitmap] |= 1;
+        encoded[second_bitmap + 125] &= !1;
+        assert!(matches!(
+            decode_coordinate_fp16_bits(&encoded),
+            Err(CoordinateCodecError::OverlappingTables)
+        ));
     }
 }
