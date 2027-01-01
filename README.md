@@ -1,33 +1,31 @@
-# MORPH synthetic INT4 inference proof
+# MORPH — architecture-agnostic weight representation
 
-This is an end-to-end executable proof of the MORPH adapter path using a synthetic neural transition model and PyTorch CPU inference.
+MORPH stores numerical weight membership independently of model architecture. Tensor names, shapes, offsets, source-format metadata, and model configuration belong to the outer manifest/adapter. The inference engine remains responsible for architecture, tensor selection, routing, kernels, and execution.
 
-## What it proves
+## Implemented
 
-- A real neural network computes next-token logits.
-- Reference weights are stored as signed packed INT4 nibbles.
-- A MORPH artifact stores the same dense weights at one bit per weight for this deliberately two-value alphabet (`-1`, `+1`).
-- MORPH decodes values exactly into ordinary tensors.
-- Both the INT4 reference and MORPH-backed model run through PyTorch `Linear` kernels and independently generate `hello`.
-- The complete MORPH artifact size, including header and JSON manifest, is measured against the packed INT4 weight payload.
+- Rust WeightProvider contract for tensor metadata and bounded tensor-relative reads.
+- FP4 E2M1 nibble decoding and packed-byte reconstruction.
+- Global FP4 numerical-table codec in src/table_codec.rs: one shared alphabet for an entire encoded stream (zero plus the fourteen nonzero E2M1 values), with a single global canonical Huffman membership stream. It does not create independent per-tensor tables.
+- Value-exact mode normalizes +0 and -0 into the one zero symbol; zero has no separate nonzero-value table. A bit-exact signed-zero mode is not implemented yet.
+- Codec rejects malformed lengths, invalid padding, bad headers, and inconsistent symbol counts.
+- Synthetic three-layer full-alphabet FP4 network test. The test rebuilds tensors through the adapter and compares PyTorch inference outputs exactly.
+- Synthetic INT4 hello proof for the deliberately binary {-1,+1} alphabet.
 
-## Scope boundary
+## Important boundaries
 
-This synthetic network uses only two of the sixteen signed INT4 code points: `-1` and `+1`. One bit per weight is sufficient for this two-symbol alphabet. This proves a 4x payload reduction for a two-value dense tensor, not that arbitrary 16-value INT4/FP4 tensors can be represented at one bit per weight. The test makes no such claim.
+The global table codec is an actual compressed 15-symbol membership stream, not the earlier raw packed-FP4 pass-through. It uses Huffman coding, so the encoded size depends on the measured symbol distribution. It does not promise one bit per arbitrary FP4 weight: a 15-symbol alphabet cannot be represented losslessly by one bit without additional structural information. The skewed-distribution unit test measures a case where the artifact is smaller; the real-model 4x target still requires corpus measurements and an end-to-end artifact including tensor metadata and scales.
 
-The runtime tensor dtype is float32 after exact decoding because PyTorch's ordinary `Linear` path is the inference engine. The serialized reference is packed signed INT4; the MORPH artifact is the alternate one-bit representation.
+The current codec API encodes one flat FP4 stream. It does not yet define the complete multi-tensor on-disk container, tensor-to-global-coordinate manifest, scalable random-access checkpoints, scale-tensor representation, or OS-level virtual filesystem. The existing WeightProvider is the engine-facing seam, not a completed filesystem implementation. The synthetic PyTorch tests are correctness tests, not tests against a production inference engine.
+
+The codec currently covers the E2M1 numerical alphabet only. Universal FP4 support additionally needs source-format adapters for MXFP4, NVFP4, their scale encodings/layouts, and each container's packing conventions. These adapters must normalize source data into the common MORPH numerical representation; they must not make the MORPH core architecture-specific.
 
 ## Run
 
-```bash
-python -m pip install -r requirements.txt
-python morph_demo.py
-```
+    cargo test --all-targets
+    python -m pip install -r requirements.txt
+    python -m unittest -v test_morph_demo.py
+    python morph_demo.py --output synthetic_hello.morph
+    python synthetic_fp4_adapter.py
 
-GitHub Actions runs the same exact-reconstruction, storage-ratio, and inference test on every push and pull request.
-
-## Architecture-neutral tensor adapter (Rust)
-
-The Rust library exposes a WeightProvider interface. An inference-engine bridge asks for tensor metadata and reads ordinary packed weight bytes by tensor name and byte range. The bridge does not need to know the model's layer layout, attention type, expert routing, or network architecture; those remain the engine's responsibility. A concrete disk-backed MORPH container and OS-level virtual-file bridge are subsequent layers, not claimed as implemented here.
-
-The current Rust MVP includes the complete 16-code FP4 E2M1 nibble mapping, packed-byte reconstruction, shape/length validation, and bounded random-access reads. It is a correctness/adapter foundation, not yet a compressed 14-table MORPH encoder and does not establish the 4x storage target.
+GitHub Actions runs the Rust codec tests, Python corruption tests, and both synthetic inference tests on every push and pull request.
