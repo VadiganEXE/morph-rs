@@ -351,12 +351,12 @@ mod tests {
     fn rejects_corrupt_graph_spans() {
         let mut values = vec![0u16; 4096];
         for i in 0..100 {
-            values[i * 20] = 0x3c00;
+            values[i] = 0x3c00;
         }
         let mut encoded = encode_coordinate_fp16_bits(&values).unwrap();
         assert_eq!(encoded[16], MODE_GRAPHS);
-        // First table span starts at byte 29; corrupt its start coordinate.
-        encoded[31] = 0xff;
+        // First table span starts at byte 29; make its start exceed the tensor.
+        encoded[31..39].fill(0xff);
         assert!(decode_coordinate_fp16_bits(&encoded).is_err());
     }
 }
