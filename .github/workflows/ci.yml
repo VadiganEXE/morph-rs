@@ -22,6 +22,8 @@ jobs:
         run: python -m unittest -v test_morph_demo.py
       - name: Run exact reconstruction and inference test
         run: python morph_demo.py --output synthetic_hello.morph
+      - name: Run three-layer full-alphabet FP4 adapter test
+        run: python synthetic_fp4_adapter.py
       - name: Upload generated MORPH artifact
         uses: actions/upload-artifact@v4
         with:
