@@ -166,3 +166,11 @@ pub use fp16_codec::{
     encode_global_bf16_bits, encode_global_fp16_bits,
     Fp16CodecError, MIN_TABLE_FREQUENCY,
 };
+
+
+pub mod coordinate_codec;
+pub use coordinate_codec::{
+    decode_coordinate_bf16_bits, decode_coordinate_fp16_bits,
+    encode_coordinate_bf16_bits, encode_coordinate_fp16_bits,
+    CoordinateCodecError,
+};
