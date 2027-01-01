@@ -202,7 +202,8 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, Fp16CodecError> {
         return Err(Fp16CodecError::InvalidHeader);
     }
     let stream_len = bit_len.checked_add(7).ok_or(Fp16CodecError::InvalidBitLength)? / 8;
-    if artifact.len() != stream_start + stream_len { return Err(Fp16CodecError::Truncated); }
+    let expected_len = stream_start.checked_add(stream_len).ok_or(Fp16CodecError::InvalidBitLength)?;
+    if artifact.len() != expected_len { return Err(Fp16CodecError::Truncated); }
     let stream = &artifact[stream_start..];
     if bit_len % 8 != 0 && stream.last().is_some_and(|b| b & ((1u8 << (8 - bit_len % 8)) - 1) != 0) {
         return Err(Fp16CodecError::InvalidPadding);
@@ -216,6 +217,7 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, Fp16CodecError> {
     }
 
     let mut out = Vec::with_capacity(count);
+    let mut actual_frequencies = vec![0u64; table_count + 1];
     let mut bit_pos = 0usize;
     for _ in 0..count {
         let mut code = 0u32;
@@ -231,6 +233,7 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, Fp16CodecError> {
             }
         }
         let symbol = decoded.ok_or(Fp16CodecError::InvalidCodebook)?;
+        actual_frequencies[symbol] += 1;
         if symbol == table_count {
             if bit_pos.checked_add(16).filter(|&end| end <= bit_len).is_none() {
                 return Err(Fp16CodecError::Truncated);
@@ -247,6 +250,7 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, Fp16CodecError> {
         }
     }
     if bit_pos != bit_len { return Err(Fp16CodecError::InvalidBitLength); }
+    if actual_frequencies != frequencies { return Err(Fp16CodecError::InvalidCodebook); }
     Ok(out)
 }
 
