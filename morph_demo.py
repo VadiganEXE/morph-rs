@@ -20,7 +20,13 @@ EOS_ID = 6
 
 def pack_int4(values: torch.Tensor) -> bytes:
     """Pack signed -1/+1 values as ordinary two's-complement INT4 nibbles."""
-    flat = values.to(torch.int8).reshape(-1).cpu().tolist()
+    raw = values.reshape(-1).cpu().tolist()
+    flat = []
+    for i, value in enumerate(raw):
+        integer = int(value)
+        if float(integer) != float(value) or not -8 <= integer <= 7:
+            raise ValueError(f"value at index {i} is not a signed INT4 integer: {value}")
+        flat.append(integer)
     out = bytearray((len(flat) + 1) // 2)
     for i, value in enumerate(flat):
         nibble = int(value) & 0x0F
@@ -32,6 +38,13 @@ def pack_int4(values: torch.Tensor) -> bytes:
 
 
 def unpack_int4(data: bytes, count: int) -> torch.Tensor:
+    if count < 0:
+        raise ValueError("INT4 element count cannot be negative")
+    expected = (count + 1) // 2
+    if len(data) != expected:
+        raise ValueError(f"INT4 payload length mismatch: expected {expected}, got {len(data)}")
+    if count & 1 and data and (data[-1] & 0xF0):
+        raise ValueError("nonzero padding nibble in INT4 payload")
     values = []
     for i in range(count):
         byte = data[i // 2]
@@ -50,6 +63,10 @@ def pack_morph(values: torch.Tensor, metadata: dict) -> bytes:
         if value == 1.0:
             bits[i // 8] |= 1 << (i & 7)
     manifest = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
+    if len(manifest) > 0xFFFF:
+        raise ValueError("MORPH manifest exceeds the v1 header limit")
+    if flat.numel() > 0xFFFFFFFF or len(bits) > 0xFFFFFFFF:
+        raise ValueError("MORPH payload exceeds the v1 header limit")
     header = struct.pack("<4sBBHII", MAGIC, VERSION, 1, len(manifest),
                          flat.numel(), len(bits))
     return header + manifest + bytes(bits)
@@ -66,10 +83,23 @@ def unpack_morph(blob: bytes) -> tuple[torch.Tensor, dict]:
         raise ValueError("unsupported MORPH demo artifact")
     manifest_start = header_size
     payload_start = manifest_start + manifest_len
-    manifest = json.loads(blob[manifest_start:payload_start])
-    payload = blob[payload_start:payload_start + payload_len]
-    if len(payload) != payload_len or payload_len != (count + 7) // 8:
-        raise ValueError("truncated or malformed MORPH payload")
+    expected_payload_len = (count + 7) // 8
+    if payload_len != expected_payload_len:
+        raise ValueError("MORPH payload length does not match element count")
+    expected_total = payload_start + payload_len
+    if len(blob) != expected_total:
+        raise ValueError(
+            f"MORPH artifact length mismatch: expected {expected_total}, got {len(blob)}"
+        )
+    try:
+        manifest = json.loads(blob[manifest_start:payload_start])
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid MORPH manifest") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("MORPH manifest must be a JSON object")
+    payload = blob[payload_start:expected_total]
+    if count & 7 and payload and (payload[-1] >> (count & 7)):
+        raise ValueError("nonzero padding bits in MORPH payload")
     values = torch.empty(count, dtype=torch.float32)
     for i in range(count):
         values[i] = 1.0 if (payload[i // 8] >> (i & 7)) & 1 else -1.0
