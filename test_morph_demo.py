@@ -61,7 +61,7 @@ class MorphArtifactTests(unittest.TestCase):
     def test_rejects_payload_length_mismatch(self):
         _, blob, _ = self.make_artifact()
         damaged = bytearray(blob)
-        struct.pack_into("<I", damaged, 12, 1)
+        struct.pack_into("<I", damaged, 12, 2)
         with self.assertRaises(ValueError):
             morph_demo.unpack_morph(bytes(damaged))
 
