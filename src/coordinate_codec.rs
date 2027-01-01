@@ -1,20 +1,23 @@
 //! Exact FP16/BF16 aligned coordinate graphs.
 //!
 //! Each profitable nonzero u16 pattern owns a graph on the original tensor
-//! coordinate axis. The graph stores only the inclusive span from its first
-//! occurrence to its last occurrence; bits inside that span retain their
-//! original coordinate alignment. A zero bit means this graph does not own the
-//! coordinate. Coordinates not owned by any value graph are sparse residuals.
-//! Positive zero is implicit. If the complete graph+residual artifact is not
-//! smaller than the raw u16 stream, the encoder emits raw mode.
+//! coordinate axis. The graph stores the inclusive span from its first to last
+//! occurrence, with one membership bit per coordinate inside that span.
+//! Coordinates not covered by a value graph are residuals or implicit +0.
+//! If a tensor contains no +0, residual coordinates are the complement of all
+//! value graphs and need no position map. If +0 exists, a single residual
+//! presence bitmap distinguishes residual values from implicit zeroes.
+//! The complete artifact is compared with dense raw u16 storage.
 
 use std::collections::BTreeMap;
 
 const MAGIC: &[u8; 8] = b"MRC16\0\x02\0";
-const HEADER_LEN: usize = 8 + 8 + 1 + 4 + 8;
+const HEADER_LEN: usize = 8 + 8 + 1 + 4 + 8 + 1;
 const TABLE_META_LEN: usize = 2 + 8 + 8;
 const MODE_RAW: u8 = 0;
 const MODE_GRAPHS: u8 = 1;
+const RESIDUAL_COMPLEMENT: u8 = 0;
+const RESIDUAL_BITMAP: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinateCodecError {
@@ -50,39 +53,14 @@ struct Candidate {
     positions: Vec<usize>,
 }
 
+fn bitset_len(count: usize) -> usize {
+    count / 8 + usize::from(count % 8 != 0)
+}
+
 fn put_u64(out: &mut Vec<u8>, value: usize) -> Result<(), CoordinateCodecError> {
     let value = u64::try_from(value).map_err(|_| CoordinateCodecError::InvalidHeader)?;
     out.extend_from_slice(&value.to_le_bytes());
     Ok(())
-}
-
-fn put_varint(out: &mut Vec<u8>, mut value: usize) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn read_varint(input: &[u8], offset: &mut usize) -> Result<usize, CoordinateCodecError> {
-    let mut value = 0usize;
-    let mut shift = 0u32;
-    loop {
-        let byte = *input.get(*offset).ok_or(CoordinateCodecError::Truncated)?;
-        *offset += 1;
-        let part = usize::from(byte & 0x7f);
-        if shift >= usize::BITS || part.checked_shl(shift).is_none() {
-            return Err(CoordinateCodecError::InvalidResiduals);
-        }
-        value = value.checked_add(part << shift).ok_or(CoordinateCodecError::InvalidResiduals)?;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-        shift = shift.checked_add(7).ok_or(CoordinateCodecError::InvalidResiduals)?;
-        if shift > usize::BITS + 7 {
-            return Err(CoordinateCodecError::InvalidResiduals);
-        }
-    }
 }
 
 fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
@@ -101,19 +79,18 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
         }
         let start = positions[0];
         let span = positions[positions.len() - 1] - start + 1;
-        let graph_bytes = (span + 7) / 8;
-        let graph_cost = graph_bytes + TABLE_META_LEN;
+        let graph_cost = bitset_len(span) + TABLE_META_LEN;
         let raw_cost = positions.len().saturating_mul(2);
         if graph_cost < raw_cost {
             candidates.push(Candidate { value, start, span, positions });
         }
     }
 
-    // Tables are serialized in value order, inherited from BTreeMap. Their
-    // coordinate spans may overlap, but their set bits may never overlap.
-    // A shared ownership bitset is cheaper than a bool-per-coordinate array.
-    let mut owned = vec![0u8; (values.len() + 7) / 8];
+    // A shared ownership bitset avoids a bool-per-coordinate allocation.
+    let mut owned = vec![0u8; bitset_len(values.len())];
+    let mut table_covered = 0usize;
     for candidate in &candidates {
+        table_covered += candidate.positions.len();
         for &coordinate in &candidate.positions {
             owned[coordinate / 8] |= 1u8 << (coordinate % 8);
         }
@@ -123,6 +100,15 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
             **value != 0 && owned[*coordinate / 8] & (1u8 << (*coordinate % 8)) == 0
         })
         .count();
+    let zero_count = values.len()
+        .checked_sub(table_covered)
+        .and_then(|n| n.checked_sub(residual_count))
+        .ok_or(CoordinateCodecError::InvalidHeader)?;
+    let residual_mode = if zero_count == 0 {
+        RESIDUAL_COMPLEMENT
+    } else {
+        RESIDUAL_BITMAP
+    };
 
     let mut graph_artifact = Vec::new();
     graph_artifact.extend_from_slice(MAGIC);
@@ -132,12 +118,13 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
         &u32::try_from(candidates.len()).map_err(|_| CoordinateCodecError::InvalidHeader)?.to_le_bytes()
     );
     put_u64(&mut graph_artifact, residual_count)?;
+    graph_artifact.push(residual_mode);
 
     for candidate in &candidates {
         graph_artifact.extend_from_slice(&candidate.value.to_le_bytes());
         put_u64(&mut graph_artifact, candidate.start)?;
         put_u64(&mut graph_artifact, candidate.span)?;
-        let mut bitmap = vec![0u8; (candidate.span + 7) / 8];
+        let mut bitmap = vec![0u8; bitset_len(candidate.span)];
         for &coordinate in &candidate.positions {
             let local = coordinate - candidate.start;
             bitmap[local / 8] |= 1u8 << (local % 8);
@@ -145,20 +132,27 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
         graph_artifact.extend_from_slice(&bitmap);
     }
 
-    let mut previous_plus_one = 0usize;
-    for (coordinate, &value) in values.iter().enumerate() {
-        if value == 0 || owned[coordinate / 8] & (1u8 << (coordinate % 8)) != 0 {
-            continue;
+    // When zeros exist, mark only residual coordinates. Otherwise every
+    // coordinate not owned by a value graph is necessarily a residual.
+    if residual_mode == RESIDUAL_BITMAP {
+        let mut residual_bitmap = vec![0u8; bitset_len(values.len())];
+        for (coordinate, &value) in values.iter().enumerate() {
+            if value != 0 && owned[coordinate / 8] & (1u8 << (coordinate % 8)) == 0 {
+                residual_bitmap[coordinate / 8] |= 1u8 << (coordinate % 8);
+            }
         }
-        let gap = coordinate.checked_sub(previous_plus_one)
-            .ok_or(CoordinateCodecError::InvalidResiduals)?;
-        put_varint(&mut graph_artifact, gap);
-        graph_artifact.extend_from_slice(&value.to_le_bytes());
-        previous_plus_one = coordinate.checked_add(1).ok_or(CoordinateCodecError::InvalidResiduals)?;
+        graph_artifact.extend_from_slice(&residual_bitmap);
     }
 
-    // A graph representation is only emitted when all graph metadata, graph
-    // bits, and residual coordinate/value pairs together beat dense raw u16.
+    // Residual values stay in original coordinate order; no per-weight symbol
+    // IDs or coordinate integers are emitted.
+    for (coordinate, &value) in values.iter().enumerate() {
+        let is_owned = owned[coordinate / 8] & (1u8 << (coordinate % 8)) != 0;
+        if value != 0 && !is_owned {
+            graph_artifact.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
     let raw_len = HEADER_LEN.checked_add(values.len().checked_mul(2)
         .ok_or(CoordinateCodecError::InvalidHeader)?)
         .ok_or(CoordinateCodecError::InvalidHeader)?;
@@ -172,6 +166,7 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
     raw.push(MODE_RAW);
     raw.extend_from_slice(&0u32.to_le_bytes());
     put_u64(&mut raw, 0)?;
+    raw.push(RESIDUAL_COMPLEMENT);
     for &value in values {
         raw.extend_from_slice(&value.to_le_bytes());
     }
@@ -205,9 +200,10 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, CoordinateCodecError> {
     let table_count = u32::from_le_bytes(artifact[17..21].try_into().unwrap()) as usize;
     let residual_count = usize::try_from(u64::from_le_bytes(artifact[21..29].try_into().unwrap()))
         .map_err(|_| CoordinateCodecError::InvalidHeader)?;
+    let residual_mode = artifact[29];
 
     if mode == MODE_RAW {
-        if table_count != 0 || residual_count != 0 {
+        if table_count != 0 || residual_count != 0 || residual_mode != RESIDUAL_COMPLEMENT {
             return Err(CoordinateCodecError::InvalidHeader);
         }
         let expected = HEADER_LEN.checked_add(count.checked_mul(2)
@@ -222,12 +218,15 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, CoordinateCodecError> {
         }
         return Ok(output);
     }
-    if mode != MODE_GRAPHS || table_count > 65536 || residual_count > count {
+    if mode != MODE_GRAPHS || table_count > 65536 || residual_count > count
+        || residual_mode > RESIDUAL_BITMAP
+    {
         return Err(CoordinateCodecError::InvalidHeader);
     }
 
     let mut output = vec![0u16; count];
-    let mut covered = vec![false; count];
+    let mut covered = vec![0u8; bitset_len(count)];
+    let mut total_covered = 0usize;
     let mut offset = HEADER_LEN;
     let mut previous_value: Option<u16> = None;
 
@@ -250,7 +249,7 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, CoordinateCodecError> {
         if end > count {
             return Err(CoordinateCodecError::InvalidTable);
         }
-        let bitmap_len = (span + 7) / 8;
+        let bitmap_len = bitset_len(span);
         let bitmap_end = offset.checked_add(bitmap_len).ok_or(CoordinateCodecError::InvalidTable)?;
         if bitmap_end > artifact.len() {
             return Err(CoordinateCodecError::Truncated);
@@ -263,7 +262,11 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, CoordinateCodecError> {
             return Err(CoordinateCodecError::InvalidTable);
         }
         let frequency: usize = bitmap.iter().map(|b| b.count_ones() as usize).sum();
-        if frequency <= 10 {
+        if frequency <= 10 || bitmap.first().map_or(true, |b| b & 1 == 0) {
+            return Err(CoordinateCodecError::InvalidTable);
+        }
+        let last_local = span - 1;
+        if bitmap[last_local / 8] & (1u8 << (last_local % 8)) == 0 {
             return Err(CoordinateCodecError::InvalidTable);
         }
         for (byte_index, &byte) in bitmap.iter().enumerate() {
@@ -271,44 +274,72 @@ fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, CoordinateCodecError> {
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let coordinate = start + byte_index * 8 + bit;
-                if coordinate >= end || covered[coordinate] {
+                if coordinate >= end {
+                    return Err(CoordinateCodecError::InvalidTable);
+                }
+                let mask = 1u8 << (coordinate % 8);
+                if covered[coordinate / 8] & mask != 0 {
                     return Err(CoordinateCodecError::OverlappingTables);
                 }
-                covered[coordinate] = true;
+                covered[coordinate / 8] |= mask;
                 output[coordinate] = value;
+                total_covered += 1;
                 bits &= bits - 1;
             }
         }
-        if bitmap[0] & 1 == 0 || {
-            let last_local = span - 1;
-            bitmap[last_local / 8] & (1u8 << (last_local % 8)) == 0
-        } {
-            return Err(CoordinateCodecError::InvalidTable);
-        }
     }
 
-    let mut previous_plus_one = 0usize;
-    for _ in 0..residual_count {
-        let gap = read_varint(artifact, &mut offset)?;
-        let coordinate = previous_plus_one.checked_add(gap)
-            .ok_or(CoordinateCodecError::InvalidResiduals)?;
-        if coordinate >= count || covered[coordinate] {
-            return Err(CoordinateCodecError::InvalidResiduals);
-        }
-        let end = offset.checked_add(2).ok_or(CoordinateCodecError::Truncated)?;
-        if end > artifact.len() {
+    let residual_bitmap = if residual_mode == RESIDUAL_BITMAP {
+        let bitmap_len = bitset_len(count);
+        let bitmap_end = offset.checked_add(bitmap_len).ok_or(CoordinateCodecError::InvalidResiduals)?;
+        if bitmap_end > artifact.len() {
             return Err(CoordinateCodecError::Truncated);
         }
-        let value = u16::from_le_bytes([artifact[offset], artifact[offset + 1]]);
-        offset = end;
-        if value == 0 {
+        let bitmap = &artifact[offset..bitmap_end];
+        offset = bitmap_end;
+        if count % 8 != 0 && bitmap.last().map_or(false, |last| {
+            last & !((1u8 << (count % 8)) - 1) != 0
+        }) {
             return Err(CoordinateCodecError::InvalidResiduals);
         }
-        output[coordinate] = value;
-        covered[coordinate] = true;
-        previous_plus_one = coordinate.checked_add(1).ok_or(CoordinateCodecError::InvalidResiduals)?;
+        let actual: usize = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+        if actual != residual_count {
+            return Err(CoordinateCodecError::InvalidResiduals);
+        }
+        for (byte_index, &byte) in bitmap.iter().enumerate() {
+            if byte & covered[byte_index] != 0 {
+                return Err(CoordinateCodecError::OverlappingTables);
+            }
+        }
+        Some(bitmap)
+    } else {
+        if count.checked_sub(total_covered) != Some(residual_count) {
+            return Err(CoordinateCodecError::InvalidResiduals);
+        }
+        None
+    };
+
+    let mut values_read = 0usize;
+    for coordinate in 0..count {
+        let is_residual = match residual_bitmap {
+            Some(bitmap) => bitmap[coordinate / 8] & (1u8 << (coordinate % 8)) != 0,
+            None => covered[coordinate / 8] & (1u8 << (coordinate % 8)) == 0,
+        };
+        if is_residual {
+            let end = offset.checked_add(2).ok_or(CoordinateCodecError::Truncated)?;
+            if end > artifact.len() {
+                return Err(CoordinateCodecError::Truncated);
+            }
+            let value = u16::from_le_bytes([artifact[offset], artifact[offset + 1]]);
+            offset = end;
+            if value == 0 {
+                return Err(CoordinateCodecError::InvalidResiduals);
+            }
+            output[coordinate] = value;
+            values_read += 1;
+        }
     }
-    if offset != artifact.len() {
+    if values_read != residual_count || offset != artifact.len() {
         return Err(CoordinateCodecError::InvalidResiduals);
     }
     Ok(output)
@@ -333,6 +364,19 @@ mod tests {
     }
 
     #[test]
+    fn no_zero_tensor_uses_table_complement_for_residual_coordinates() {
+        let mut values: Vec<u16> = (0..4096).map(|i| (0x5000 + i) as u16).collect();
+        for value in &mut values[..100] {
+            *value = 0x3c00;
+        }
+        let encoded = encode_coordinate_bf16_bits(&values).unwrap();
+        assert_eq!(encoded[16], MODE_GRAPHS);
+        assert_eq!(encoded[29], RESIDUAL_COMPLEMENT);
+        assert!(encoded.len() < HEADER_LEN + values.len() * 2);
+        assert_eq!(decode_coordinate_bf16_bits(&encoded).unwrap(), values);
+    }
+
+    #[test]
     fn raw_fallback_wins_when_graphs_and_residuals_cost_more() {
         let values: Vec<u16> = (0..4096).map(|i| (i + 1) as u16).collect();
         let encoded = encode_coordinate_bf16_bits(&values).unwrap();
@@ -349,6 +393,7 @@ mod tests {
             values[i * 2] = 0x3c00;
         }
         let encoded = encode_coordinate_bf16_bits(&values).unwrap();
+        assert_eq!(encoded[29], RESIDUAL_BITMAP);
         assert_eq!(decode_coordinate_bf16_bits(&encoded).unwrap(), values);
     }
 
@@ -360,8 +405,8 @@ mod tests {
         }
         let mut encoded = encode_coordinate_fp16_bits(&values).unwrap();
         assert_eq!(encoded[16], MODE_GRAPHS);
-        // First table span starts at byte 29; make its start exceed the tensor.
-        encoded[31..39].fill(0xff);
+        // First table span starts at byte 30; make its start exceed the tensor.
+        encoded[32..40].fill(0xff);
         assert!(decode_coordinate_fp16_bits(&encoded).is_err());
     }
 }
