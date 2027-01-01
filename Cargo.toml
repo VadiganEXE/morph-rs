@@ -1,0 +1,12 @@
+[package]
+name = "morph-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Architecture-agnostic MORPH weight storage and virtual tensor adapter"
+
+[lib]
+name = "morph"
+path = "src/lib.rs"
+
+[dependencies]
