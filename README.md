@@ -31,3 +31,10 @@ The codec currently covers the E2M1 numerical alphabet only. Universal FP4 suppo
     python synthetic_fp4_adapter.py
 
 GitHub Actions runs the Rust codec tests, Python corruption tests, and both synthetic inference tests on every push and pull request.
+
+
+## Shared-coordinate FP16/BF16 experiment
+
+- `src/coordinate_codec.rs` implements the literal shared-coordinate interpretation: each selected exact u16 value owns a full-length bitmap, where bit i refers to original coordinate i. Coordinates absent from all selected tables are stored as raw u16 residuals in coordinate order. There are no per-weight table IDs or Huffman symbols.
+- A value gets a table only when its raw occurrences (2 bytes each) exceed the full bitmap plus its value/frequency metadata. The fixed artifact header is also accounted for before retaining any tables. Signed zero, infinities, NaN payloads, and all other u16 patterns are preserved exactly.
+- This representation is intentionally a literal bitmap baseline. Its cost is one full coordinate bitmap per selected value; it is not a compressed sparse bitmap. Real-model measurements must include every bitmap and all metadata.
