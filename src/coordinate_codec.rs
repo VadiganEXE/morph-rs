@@ -111,16 +111,18 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
 
     // Tables are serialized in value order, inherited from BTreeMap. Their
     // coordinate spans may overlap, but their set bits may never overlap.
-    let mut owned = vec![false; values.len()];
+    // A shared ownership bitset is cheaper than a bool-per-coordinate array.
+    let mut owned = vec![0u8; (values.len() + 7) / 8];
     for candidate in &candidates {
         for &coordinate in &candidate.positions {
-            owned[coordinate] = true;
+            owned[coordinate / 8] |= 1u8 << (coordinate % 8);
         }
     }
-
-    let residuals: Vec<(usize, u16)> = values.iter().copied().enumerate()
-        .filter(|(coordinate, value)| *value != 0 && !owned[*coordinate])
-        .collect();
+    let residual_count = values.iter().enumerate()
+        .filter(|(coordinate, value)| {
+            **value != 0 && owned[*coordinate / 8] & (1u8 << (*coordinate % 8)) == 0
+        })
+        .count();
 
     let mut graph_artifact = Vec::new();
     graph_artifact.extend_from_slice(MAGIC);
@@ -129,7 +131,7 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
     graph_artifact.extend_from_slice(
         &u32::try_from(candidates.len()).map_err(|_| CoordinateCodecError::InvalidHeader)?.to_le_bytes()
     );
-    put_u64(&mut graph_artifact, residuals.len())?;
+    put_u64(&mut graph_artifact, residual_count)?;
 
     for candidate in &candidates {
         graph_artifact.extend_from_slice(&candidate.value.to_le_bytes());
@@ -144,7 +146,10 @@ fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
     }
 
     let mut previous_plus_one = 0usize;
-    for (coordinate, value) in residuals {
+    for (coordinate, &value) in values.iter().enumerate() {
+        if value == 0 || owned[coordinate / 8] & (1u8 << (coordinate % 8)) != 0 {
+            continue;
+        }
         let gap = coordinate.checked_sub(previous_plus_one)
             .ok_or(CoordinateCodecError::InvalidResiduals)?;
         put_varint(&mut graph_artifact, gap);
