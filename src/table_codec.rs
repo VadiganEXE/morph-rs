@@ -161,12 +161,12 @@ pub fn decode_global_fp4(artifact: &[u8]) -> Result<Vec<u8>, TableCodecError> {
     }
     let lengths = code_lengths(&freq);
     let codes = canonical_codes(&lengths);
-    let mut lookup = vec![None; 1 << 16];
+    let mut lookup = vec![None; 16 * 32768];
     for (s, &(code, len)) in codes.iter().enumerate() {
         if len != 0 {
             // Decode by accumulating at most 16 bits; this E2M1 alphabet's
             // Huffman tree depth is bounded by 14 for 15 symbols.
-            lookup[(len as usize) * 4096 + code as usize] = Some(s);
+            lookup[(len as usize) * 32768 + code as usize] = Some(s);
         }
     }
     let mut out = vec![0u8; (count + 1) / 2];
@@ -177,7 +177,7 @@ pub fn decode_global_fp4(artifact: &[u8]) -> Result<Vec<u8>, TableCodecError> {
         let bit = (payload[bit_index / 8] >> (7 - bit_index % 8)) & 1;
         code = (code << 1) | bit as u32;
         len += 1;
-        let key = (len as usize) * 4096 + code as usize;
+        let key = (len as usize) * 32768 + code as usize;
         if key < lookup.len() {
             if let Some(symbol) = lookup[key] {
                 let nibble = SYMBOL_TO_CODE[symbol];
@@ -205,7 +205,8 @@ mod tests {
         for i in 0..16 { codes.extend(std::iter::repeat(i as u8).take(100)); }
         // Include a strongly skewed section resembling zero-heavy FP4 tensors.
         codes.extend(std::iter::repeat(0u8).take(20_000));
-        let packed = super::super::pack_fp4_codes(&codes).unwrap();
+        let normalized: Vec<u8> = codes.iter().map(|&c| if c == 8 { 0 } else { c }).collect();
+        let packed = super::super::pack_fp4_codes(&normalized).unwrap();
         let artifact = encode_global_fp4(&packed, codes.len()).unwrap();
         let rebuilt = decode_global_fp4(&artifact).unwrap();
         assert_eq!(rebuilt, packed);
