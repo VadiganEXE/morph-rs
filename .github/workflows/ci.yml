@@ -1,0 +1,23 @@
+name: synthetic-inference
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyTorch
+        run: python -m pip install --upgrade pip torch
+      - name: Run exact reconstruction and inference test
+        run: python morph_demo.py --output synthetic_hello.morph
+      - name: Upload generated MORPH artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-hello-morph
+          path: synthetic_hello.morph
