@@ -154,3 +154,7 @@ mod tests {
         assert!(store.tensor_info("missing").is_err());
     }
 }
+
+
+pub mod table_codec;
+pub use table_codec::{decode_global_fp4, encode_global_fp4, TableCodecError};
