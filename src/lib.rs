@@ -158,3 +158,11 @@ mod tests {
 
 pub mod table_codec;
 pub use table_codec::{decode_global_fp4, encode_global_fp4, TableCodecError};
+
+
+pub mod fp16_codec;
+pub use fp16_codec::{
+    decode_global_bf16_bits, decode_global_fp16_bits,
+    encode_global_bf16_bits, encode_global_fp16_bits,
+    Fp16CodecError, MIN_TABLE_FREQUENCY,
+};
