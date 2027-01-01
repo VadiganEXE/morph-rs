@@ -1,16 +1,20 @@
-//! Exact FP16/BF16 coordinate tables.
+//! Exact FP16/BF16 aligned coordinate graphs.
 //!
-//! Each selected value owns a full-length bitmap over the original coordinate
-//! domain. A set bit means that exact u16 value occurs at that coordinate.
-//! Coordinates not covered by any table are stored as raw u16 residuals in
-//! coordinate order. Tables are selected only when their bitmap plus metadata
-//! costs less than the raw 16-bit occurrences they replace.
+//! Each profitable nonzero u16 pattern owns a graph on the original tensor
+//! coordinate axis. The graph stores only the inclusive span from its first
+//! occurrence to its last occurrence; bits inside that span retain their
+//! original coordinate alignment. A zero bit means this graph does not own the
+//! coordinate. Coordinates not owned by any value graph are sparse residuals.
+//! Positive zero is implicit. If the complete graph+residual artifact is not
+//! smaller than the raw u16 stream, the encoder emits raw mode.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-const MAGIC: &[u8; 8] = b"MRC16\0\x01\0";
-const FIXED_HEADER_LEN: usize = 8 + 8 + 4 + 8;
-const TABLE_META_LEN: usize = 2 + 8;
+const MAGIC: &[u8; 8] = b"MRC16\0\x02\0";
+const HEADER_LEN: usize = 8 + 8 + 1 + 4 + 8;
+const TABLE_META_LEN: usize = 2 + 8 + 8;
+const MODE_RAW: u8 = 0;
+const MODE_GRAPHS: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinateCodecError {
@@ -19,7 +23,7 @@ pub enum CoordinateCodecError {
     InvalidHeader,
     InvalidTable,
     OverlappingTables,
-    InvalidResidualCount,
+    InvalidResiduals,
 }
 impl std::fmt::Display for CoordinateCodecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,89 +32,155 @@ impl std::fmt::Display for CoordinateCodecError {
 }
 impl std::error::Error for CoordinateCodecError {}
 
-/// Encodes exact IEEE FP16 words using shared-coordinate value bitmaps.
+/// Encodes exact IEEE FP16 words as aligned value graphs where profitable.
 pub fn encode_coordinate_fp16_bits(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
     encode_words(values)
 }
 
-/// Encodes exact BF16 words using shared-coordinate value bitmaps.
+/// Encodes exact BF16 words as aligned value graphs where profitable.
 pub fn encode_coordinate_bf16_bits(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
     encode_words(values)
 }
 
-fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
-    let count = values.len();
-    let bitmap_len = count.checked_add(7).ok_or(CoordinateCodecError::InvalidHeader)? / 8;
-
-    let mut frequencies = BTreeMap::<u16, u64>::new();
-    for &value in values {
-        let entry = frequencies.entry(value).or_default();
-        *entry = entry.checked_add(1).ok_or(CoordinateCodecError::InvalidHeader)?;
-    }
-
-    // A table costs one bit per coordinate plus its exact u16 value and
-    // frequency metadata. It must beat storing all of its occurrences as u16.
-    let mut tables: Vec<(u16, u64)> = frequencies
-        .into_iter()
-        .filter(|(_, frequency)| {
-            *frequency > 10
-                && frequency.saturating_mul(2) > (bitmap_len as u64).saturating_add(TABLE_META_LEN as u64)
-        })
-        .collect();
-
-    let mut total_saving = 0u64;
-    for (_, frequency) in &tables {
-        let raw_cost = frequency.saturating_mul(2);
-        let table_cost = (bitmap_len as u64).saturating_add(TABLE_META_LEN as u64);
-        total_saving = total_saving.saturating_add(raw_cost.saturating_sub(table_cost));
-    }
-
-    // Account for the fixed container header too. If no table pays for the
-    // header, emit a valid raw-only artifact instead of forcing a bad table.
-    if tables.is_empty() || total_saving <= FIXED_HEADER_LEN as u64 {
-        tables.clear();
-    }
-
-    let table_index: HashMap<u16, usize> = tables.iter().enumerate()
-        .map(|(index, (value, _))| (*value, index))
-        .collect();
-    let residual_count = values.iter().filter(|v| !table_index.contains_key(v)).count();
-    let mut bitmaps = vec![vec![0u8; bitmap_len]; tables.len()];
-    for (coordinate, value) in values.iter().enumerate() {
-        if let Some(&table) = table_index.get(value) {
-            bitmaps[table][coordinate / 8] |= 1u8 << (coordinate % 8);
-        }
-    }
-
-    let table_count = u32::try_from(tables.len()).map_err(|_| CoordinateCodecError::InvalidHeader)?;
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(count as u64).to_le_bytes());
-    out.extend_from_slice(&table_count.to_le_bytes());
-    out.extend_from_slice(&(residual_count as u64).to_le_bytes());
-
-    for (index, (value, frequency)) in tables.iter().enumerate() {
-        out.extend_from_slice(&value.to_le_bytes());
-        out.extend_from_slice(&frequency.to_le_bytes());
-        out.extend_from_slice(&bitmaps[index]);
-    }
-
-    for &word in values {
-        if !table_index.contains_key(&word) {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-    }
-    Ok(out)
+#[derive(Debug)]
+struct Candidate {
+    value: u16,
+    start: usize,
+    span: usize,
+    positions: Vec<usize>,
 }
 
-/// Decodes a shared-coordinate FP16/BF16 artifact into exact original u16 words.
+fn put_u64(out: &mut Vec<u8>, value: usize) -> Result<(), CoordinateCodecError> {
+    let value = u64::try_from(value).map_err(|_| CoordinateCodecError::InvalidHeader)?;
+    out.extend_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_varint(input: &[u8], offset: &mut usize) -> Result<usize, CoordinateCodecError> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let byte = *input.get(*offset).ok_or(CoordinateCodecError::Truncated)?;
+        *offset += 1;
+        let part = usize::from(byte & 0x7f);
+        if shift >= usize::BITS || part.checked_shl(shift).is_none() {
+            return Err(CoordinateCodecError::InvalidResiduals);
+        }
+        value = value.checked_add(part << shift).ok_or(CoordinateCodecError::InvalidResiduals)?;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift = shift.checked_add(7).ok_or(CoordinateCodecError::InvalidResiduals)?;
+        if shift > usize::BITS + 7 {
+            return Err(CoordinateCodecError::InvalidResiduals);
+        }
+    }
+}
+
+fn encode_words(values: &[u16]) -> Result<Vec<u8>, CoordinateCodecError> {
+    let mut occurrences = BTreeMap::<u16, Vec<usize>>::new();
+    for (coordinate, &value) in values.iter().enumerate() {
+        // Positive zero is represented by the absence of every graph.
+        if value != 0 {
+            occurrences.entry(value).or_default().push(coordinate);
+        }
+    }
+
+    let mut candidates = Vec::<Candidate>::new();
+    for (value, positions) in occurrences {
+        if positions.len() <= 10 {
+            continue;
+        }
+        let start = positions[0];
+        let span = positions[positions.len() - 1] - start + 1;
+        let graph_bytes = (span + 7) / 8;
+        let graph_cost = graph_bytes + TABLE_META_LEN;
+        let raw_cost = positions.len().saturating_mul(2);
+        if graph_cost < raw_cost {
+            candidates.push(Candidate { value, start, span, positions });
+        }
+    }
+
+    // Tables are serialized in value order, inherited from BTreeMap. Their
+    // coordinate spans may overlap, but their set bits may never overlap.
+    let mut owned = vec![false; values.len()];
+    for candidate in &candidates {
+        for &coordinate in &candidate.positions {
+            owned[coordinate] = true;
+        }
+    }
+
+    let residuals: Vec<(usize, u16)> = values.iter().copied().enumerate()
+        .filter(|(coordinate, value)| *value != 0 && !owned[*coordinate])
+        .collect();
+
+    let mut graph_artifact = Vec::new();
+    graph_artifact.extend_from_slice(MAGIC);
+    put_u64(&mut graph_artifact, values.len())?;
+    graph_artifact.push(MODE_GRAPHS);
+    graph_artifact.extend_from_slice(
+        &u32::try_from(candidates.len()).map_err(|_| CoordinateCodecError::InvalidHeader)?.to_le_bytes()
+    );
+    put_u64(&mut graph_artifact, residuals.len())?;
+
+    for candidate in &candidates {
+        graph_artifact.extend_from_slice(&candidate.value.to_le_bytes());
+        put_u64(&mut graph_artifact, candidate.start)?;
+        put_u64(&mut graph_artifact, candidate.span)?;
+        let mut bitmap = vec![0u8; (candidate.span + 7) / 8];
+        for &coordinate in &candidate.positions {
+            let local = coordinate - candidate.start;
+            bitmap[local / 8] |= 1u8 << (local % 8);
+        }
+        graph_artifact.extend_from_slice(&bitmap);
+    }
+
+    let mut previous_plus_one = 0usize;
+    for (coordinate, value) in residuals {
+        let gap = coordinate.checked_sub(previous_plus_one)
+            .ok_or(CoordinateCodecError::InvalidResiduals)?;
+        put_varint(&mut graph_artifact, gap);
+        graph_artifact.extend_from_slice(&value.to_le_bytes());
+        previous_plus_one = coordinate.checked_add(1).ok_or(CoordinateCodecError::InvalidResiduals)?;
+    }
+
+    // A graph representation is only emitted when all graph metadata, graph
+    // bits, and residual coordinate/value pairs together beat dense raw u16.
+    let raw_len = HEADER_LEN.checked_add(values.len().checked_mul(2)
+        .ok_or(CoordinateCodecError::InvalidHeader)?)
+        .ok_or(CoordinateCodecError::InvalidHeader)?;
+    if graph_artifact.len() < raw_len {
+        return Ok(graph_artifact);
+    }
+
+    let mut raw = Vec::with_capacity(raw_len);
+    raw.extend_from_slice(MAGIC);
+    put_u64(&mut raw, values.len())?;
+    raw.push(MODE_RAW);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    put_u64(&mut raw, 0)?;
+    for &value in values {
+        raw.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(raw)
+}
+
+/// Decodes an aligned FP16 value-graph artifact into exact original u16 words.
 pub fn decode_coordinate_fp16_bits(
     artifact: &[u8],
 ) -> Result<Vec<u16>, CoordinateCodecError> {
     decode_words(artifact)
 }
 
-/// Decodes a shared-coordinate FP16/BF16 artifact into exact original u16 words.
+/// Decodes an aligned BF16 value-graph artifact into exact original u16 words.
 pub fn decode_coordinate_bf16_bits(
     artifact: &[u8],
 ) -> Result<Vec<u16>, CoordinateCodecError> {
@@ -118,113 +188,123 @@ pub fn decode_coordinate_bf16_bits(
 }
 
 fn decode_words(artifact: &[u8]) -> Result<Vec<u16>, CoordinateCodecError> {
-    if artifact.len() < FIXED_HEADER_LEN {
+    if artifact.len() < HEADER_LEN {
         return Err(CoordinateCodecError::Truncated);
     }
     if &artifact[..8] != MAGIC {
         return Err(CoordinateCodecError::BadMagic);
     }
+    let count = usize::try_from(u64::from_le_bytes(artifact[8..16].try_into().unwrap()))
+        .map_err(|_| CoordinateCodecError::InvalidHeader)?;
+    let mode = artifact[16];
+    let table_count = u32::from_le_bytes(artifact[17..21].try_into().unwrap()) as usize;
+    let residual_count = usize::try_from(u64::from_le_bytes(artifact[21..29].try_into().unwrap()))
+        .map_err(|_| CoordinateCodecError::InvalidHeader)?;
 
-    let read_u32 = |p: usize| u32::from_le_bytes(artifact[p..p + 4].try_into().unwrap());
-    let read_u64 = |p: usize| u64::from_le_bytes(artifact[p..p + 8].try_into().unwrap());
-    let count = usize::try_from(read_u64(8)).map_err(|_| CoordinateCodecError::InvalidHeader)?;
-    let table_count = read_u32(16) as usize;
-    let residual_count =
-        usize::try_from(read_u64(20)).map_err(|_| CoordinateCodecError::InvalidHeader)?;
-    if table_count > 65536 || residual_count > count {
+    if mode == MODE_RAW {
+        if table_count != 0 || residual_count != 0 {
+            return Err(CoordinateCodecError::InvalidHeader);
+        }
+        let expected = HEADER_LEN.checked_add(count.checked_mul(2)
+            .ok_or(CoordinateCodecError::InvalidHeader)?)
+            .ok_or(CoordinateCodecError::InvalidHeader)?;
+        if artifact.len() != expected {
+            return Err(CoordinateCodecError::Truncated);
+        }
+        let mut output = Vec::with_capacity(count);
+        for pair in artifact[HEADER_LEN..].chunks_exact(2) {
+            output.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        return Ok(output);
+    }
+    if mode != MODE_GRAPHS || table_count > 65536 || residual_count > count {
         return Err(CoordinateCodecError::InvalidHeader);
     }
 
-    let bitmap_len = count.checked_add(7).ok_or(CoordinateCodecError::InvalidHeader)? / 8;
-    let per_table = TABLE_META_LEN
-        .checked_add(bitmap_len)
-        .ok_or(CoordinateCodecError::InvalidHeader)?;
-    let tables_bytes = table_count
-        .checked_mul(per_table)
-        .ok_or(CoordinateCodecError::InvalidHeader)?;
-    let residual_bytes = residual_count
-        .checked_mul(2)
-        .ok_or(CoordinateCodecError::InvalidHeader)?;
-    let expected_len = FIXED_HEADER_LEN
-        .checked_add(tables_bytes)
-        .and_then(|n| n.checked_add(residual_bytes))
-        .ok_or(CoordinateCodecError::InvalidHeader)?;
-    if artifact.len() != expected_len {
-        return Err(CoordinateCodecError::Truncated);
-    }
-
-    let mut covered = vec![0u8; bitmap_len];
     let mut output = vec![0u16; count];
-    let mut total_covered = 0usize;
-    let mut previous_value = None;
-    let mut offset = FIXED_HEADER_LEN;
+    let mut covered = vec![false; count];
+    let mut offset = HEADER_LEN;
+    let mut previous_value: Option<u16> = None;
 
     for _ in 0..table_count {
-        let value = u16::from_le_bytes(artifact[offset..offset + 2].try_into().unwrap());
-        let frequency = usize::try_from(u64::from_le_bytes(
-            artifact[offset + 2..offset + 10].try_into().unwrap(),
-        ))
-        .map_err(|_| CoordinateCodecError::InvalidTable)?;
-        offset += TABLE_META_LEN;
-
-        if frequency <= 10 || previous_value.is_some_and(|previous| previous >= value) {
+        let meta_end = offset.checked_add(TABLE_META_LEN).ok_or(CoordinateCodecError::InvalidHeader)?;
+        if meta_end > artifact.len() {
+            return Err(CoordinateCodecError::Truncated);
+        }
+        let value = u16::from_le_bytes([artifact[offset], artifact[offset + 1]]);
+        let start = usize::try_from(u64::from_le_bytes(artifact[offset + 2..offset + 10].try_into().unwrap()))
+            .map_err(|_| CoordinateCodecError::InvalidTable)?;
+        let span = usize::try_from(u64::from_le_bytes(artifact[offset + 10..offset + 18].try_into().unwrap()))
+            .map_err(|_| CoordinateCodecError::InvalidTable)?;
+        offset = meta_end;
+        if value == 0 || span == 0 || previous_value.map_or(false, |v| v >= value) {
             return Err(CoordinateCodecError::InvalidTable);
         }
         previous_value = Some(value);
-        let bitmap = &artifact[offset..offset + bitmap_len];
-        offset += bitmap_len;
-
-        if count % 8 != 0
-            && bitmap.last().is_some_and(|last| {
-                last & !((1u8 << (count % 8)) - 1) != 0
-            })
-        {
+        let end = start.checked_add(span).ok_or(CoordinateCodecError::InvalidTable)?;
+        if end > count {
             return Err(CoordinateCodecError::InvalidTable);
         }
-
-        let actual_frequency: usize = bitmap.iter().map(|byte| byte.count_ones() as usize).sum();
-        if actual_frequency != frequency {
+        let bitmap_len = (span + 7) / 8;
+        let bitmap_end = offset.checked_add(bitmap_len).ok_or(CoordinateCodecError::InvalidTable)?;
+        if bitmap_end > artifact.len() {
+            return Err(CoordinateCodecError::Truncated);
+        }
+        let bitmap = &artifact[offset..bitmap_end];
+        offset = bitmap_end;
+        if span % 8 != 0 && bitmap.last().map_or(false, |last| {
+            last & !((1u8 << (span % 8)) - 1) != 0
+        }) {
             return Err(CoordinateCodecError::InvalidTable);
         }
-        if (frequency as u64).saturating_mul(2)
-            <= (bitmap_len as u64).saturating_add(TABLE_META_LEN as u64)
-        {
+        let frequency: usize = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+        if frequency <= 10 {
             return Err(CoordinateCodecError::InvalidTable);
         }
-
         for (byte_index, &byte) in bitmap.iter().enumerate() {
             let mut bits = byte;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
-                let coordinate = byte_index * 8 + bit;
-                let mask = 1u8 << bit;
-                if covered[byte_index] & mask != 0 {
+                let coordinate = start + byte_index * 8 + bit;
+                if coordinate >= end || covered[coordinate] {
                     return Err(CoordinateCodecError::OverlappingTables);
                 }
-                covered[byte_index] |= mask;
+                covered[coordinate] = true;
                 output[coordinate] = value;
-                total_covered += 1;
                 bits &= bits - 1;
             }
         }
-    }
-
-    if total_covered.checked_add(residual_count) != Some(count) {
-        return Err(CoordinateCodecError::InvalidResidualCount);
-    }
-
-    for coordinate in 0..count {
-        if covered[coordinate / 8] & (1u8 << (coordinate % 8)) == 0 {
-            if offset + 2 > artifact.len() {
-                return Err(CoordinateCodecError::Truncated);
-            }
-            output[coordinate] =
-                u16::from_le_bytes(artifact[offset..offset + 2].try_into().unwrap());
-            offset += 2;
+        if bitmap[0] & 1 == 0 || {
+            let last_local = span - 1;
+            bitmap[last_local / 8] & (1u8 << (last_local % 8)) == 0
+        } {
+            return Err(CoordinateCodecError::InvalidTable);
         }
     }
+
+    let mut previous_plus_one = 0usize;
+    for _ in 0..residual_count {
+        let gap = read_varint(artifact, &mut offset)?;
+        let coordinate = previous_plus_one.checked_add(gap)
+            .ok_or(CoordinateCodecError::InvalidResiduals)?;
+        if coordinate >= count || covered[coordinate] {
+            return Err(CoordinateCodecError::InvalidResiduals);
+        }
+        let end = offset.checked_add(2).ok_or(CoordinateCodecError::Truncated)?;
+        if end > artifact.len() {
+            return Err(CoordinateCodecError::Truncated);
+        }
+        let value = u16::from_le_bytes([artifact[offset], artifact[offset + 1]]);
+        offset = end;
+        if value == 0 {
+            return Err(CoordinateCodecError::InvalidResiduals);
+        }
+        output[coordinate] = value;
+        covered[coordinate] = true;
+        previous_plus_one = coordinate.checked_add(1).ok_or(CoordinateCodecError::InvalidResiduals)?;
+    }
     if offset != artifact.len() {
-        return Err(CoordinateCodecError::InvalidResidualCount);
+        return Err(CoordinateCodecError::InvalidResiduals);
     }
     Ok(output)
 }
@@ -234,53 +314,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uses_original_coordinate_bitmaps_and_roundtrips_exactly() {
-        let mut values = Vec::new();
-        values.extend(std::iter::repeat(0x3c00u16).take(3000));
-        values.extend(std::iter::repeat(0x4000u16).take(2000));
-        values.extend((0u16..1000).map(|v| 0x5000 | v));
+    fn compact_graphs_preserve_shared_original_coordinates() {
+        let mut values = vec![0u16; 4096];
+        for i in 0..100 {
+            values[i * 20] = 0x3c00;
+            values[i * 20 + 1] = 0x4000;
+        }
         let encoded = encode_coordinate_fp16_bits(&values).unwrap();
-        assert_eq!(decode_coordinate_fp16_bits(&encoded).unwrap(), values);
-        let count = u32::from_le_bytes(encoded[16..20].try_into().unwrap());
-        assert_eq!(count, 2);
-        let bitmap_len = (values.len() + 7) / 8;
-        let first_bitmap = &encoded[FIXED_HEADER_LEN + TABLE_META_LEN
-            ..FIXED_HEADER_LEN + TABLE_META_LEN + bitmap_len];
-        assert_eq!(first_bitmap[0] & 1, 1);
-        assert_eq!(first_bitmap[0] & 2, 0);
+        let decoded = decode_coordinate_fp16_bits(&encoded).unwrap();
+        assert_eq!(decoded, values);
+        assert_eq!(encoded[16], MODE_GRAPHS);
+        assert_eq!(u32::from_le_bytes(encoded[17..21].try_into().unwrap()), 2);
     }
 
     #[test]
-    fn rejects_unprofitable_tables_and_preserves_all_raw_values() {
-        let values: Vec<u16> = (0..1000).map(|v| v as u16).collect();
+    fn raw_fallback_wins_when_graphs_and_residuals_cost_more() {
+        let values: Vec<u16> = (0..4096).map(|i| (i + 1) as u16).collect();
         let encoded = encode_coordinate_bf16_bits(&values).unwrap();
-        assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), 0);
+        assert_eq!(encoded[16], MODE_RAW);
         assert_eq!(decode_coordinate_bf16_bits(&encoded).unwrap(), values);
     }
 
     #[test]
-    fn preserves_signed_zero_nan_payloads_and_residual_order() {
-        let mut values = vec![0x0000, 0x8000, 0x7fc1, 0xffc2];
-        values.extend(std::iter::repeat(0x3f80).take(1000));
-        values.extend(std::iter::repeat(0x0000).take(20));
+    fn zero_is_implicit_and_residuals_keep_exact_coordinates() {
+        let mut values = vec![0u16; 8192];
+        values[0] = 0x8000; // preserve negative zero as a nonzero bit pattern
+        values[7] = 0x7fc1; // NaN payload
+        for i in 100..3000 {
+            values[i * 2] = 0x3c00;
+        }
         let encoded = encode_coordinate_bf16_bits(&values).unwrap();
         assert_eq!(decode_coordinate_bf16_bits(&encoded).unwrap(), values);
     }
 
     #[test]
-    fn rejects_overlapping_table_bitmaps() {
-        let mut values = Vec::new();
-        values.extend(std::iter::repeat(0x3c00u16).take(1000));
-        values.extend(std::iter::repeat(0x4000u16).take(1000));
+    fn rejects_corrupt_graph_spans() {
+        let mut values = vec![0u16; 4096];
+        for i in 0..100 {
+            values[i * 20] = 0x3c00;
+        }
         let mut encoded = encode_coordinate_fp16_bits(&values).unwrap();
-        let bitmap_len = (values.len() + 7) / 8;
-        let second_bitmap = FIXED_HEADER_LEN + (TABLE_META_LEN + bitmap_len) + TABLE_META_LEN;
-        // Move one second-table bit onto coordinate zero, already owned by table one.
-        encoded[second_bitmap] |= 1;
-        encoded[second_bitmap + 125] &= !1;
-        assert!(matches!(
-            decode_coordinate_fp16_bits(&encoded),
-            Err(CoordinateCodecError::OverlappingTables)
-        ));
+        assert_eq!(encoded[16], MODE_GRAPHS);
+        // First table span starts at byte 29; corrupt its start coordinate.
+        encoded[31] = 0xff;
+        assert!(decode_coordinate_fp16_bits(&encoded).is_err());
     }
 }
