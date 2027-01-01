@@ -33,8 +33,10 @@ The codec currently covers the E2M1 numerical alphabet only. Universal FP4 suppo
 GitHub Actions runs the Rust codec tests, Python corruption tests, and both synthetic inference tests on every push and pull request.
 
 
-## Shared-coordinate FP16/BF16 experiment
+## Shared-coordinate FP16/BF16 value graphs
 
-- `src/coordinate_codec.rs` implements the literal shared-coordinate interpretation: each selected exact u16 value owns a full-length bitmap, where bit i refers to original coordinate i. Coordinates absent from all selected tables are stored as raw u16 residuals in coordinate order. There are no per-weight table IDs or Huffman symbols.
-- A value gets a table only when its raw occurrences (2 bytes each) exceed the full bitmap plus its value/frequency metadata. The fixed artifact header is also accounted for before retaining any tables. Signed zero, infinities, NaN payloads, and all other u16 patterns are preserved exactly.
-- This representation is intentionally a literal bitmap baseline. Its cost is one full coordinate bitmap per selected value; it is not a compressed sparse bitmap. Real-model measurements must include every bitmap and all metadata.
+- `src/coordinate_codec.rs` implements aligned per-value graphs. Each exact nonzero u16 pattern gets a separate graph only when it occurs more than 10 times and its local-span bitmap plus metadata costs less than storing its occurrences as raw u16 values.
+- A graph records its original-coordinate start and span, then one membership bit per coordinate inside that span. A set bit means the graph's exact value owns that original coordinate; a clear bit means another value or zero owns it. Graph spans can overlap, but set bits cannot.
+- Positive zero is implicit. Unrepresented nonzero values are residuals encoded as coordinate gaps plus exact u16 values. The encoder compares the complete graph+residual artifact against dense raw u16 storage and falls back to raw mode whenever the graph artifact is not smaller.
+- Signed zero, infinities, NaN payloads, and subnormals are preserved as exact u16 bit patterns. The graph format is lossless and tensor-local; tensor names, shapes, and dtype remain outer manifest metadata.
+- This is a coordinate-graph baseline, not pattern mining. It does not claim that arbitrary BF16 tensors compress: scattered exact values can make their aligned spans too large, in which case the encoder correctly retains raw mode.
